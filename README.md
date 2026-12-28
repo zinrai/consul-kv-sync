@@ -1,76 +1,56 @@
 # consul-kv-sync
 
-A tool to synchronize YAML configuration files to Consul KV store using the [Transaction API](https://developer.hashicorp.com/consul/api-docs/txn).
-
-## Features
-
-- Batch synchronization of every YAML file in a directory to Consul KV
-- Duplicate key detection across files
-- Dry-run mode for validation
-- Atomic operations using Consul Transaction API (up to 64 operations per transaction)
-- Export to Consul KV JSON format for backup or import
-
-## Quick Start
-
-Use the example directly from the example directory:
-
-```bash
-$ cd example
-$ consul-kv-sync -dir kv-files/development -dry-run
-```
+Compares the keys given as JSON on standard input with Consul KV, and writes the ones that differ. It leaves every other key alone.
 
 ## Usage
 
-Show help:
-
 ```bash
-$ consul-kv-sync -h
+$ export CONSUL_HTTP_ADDR=http://consul.example.com:8500
+$ consul-kv-sync < kv.json          # print the differences
+$ consul-kv-sync -apply < kv.json   # make the changes
 ```
 
-Sync a directory:
-
-```bash
-$ consul-kv-sync -dir kv-files/production
+```
+http://consul.example.com:8500: 2 change(s)
+create "app/server/host": "0.0.0.0"
+update "app/server/port": "9090" -> "8080"
 ```
 
-Dry run:
+Exit status:
 
-```bash
-$ consul-kv-sync -dir kv-files/staging -dry-run
+- `0`: every key in the input has its value in Consul
+- `1`: there are differences; with `-apply`, there still are after the writes
+- `2`: an error occurred
+
+## Input
+
+One JSON object that maps each key to its value:
+
+```json
+{
+  "app/server/host": "0.0.0.0",
+  "app/server/port": "8080"
+}
 ```
 
-Verbose output with custom Consul address:
+Values are strings, as they are in Consul KV. Anything else is an error. See `example.json` for a longer one.
 
-```bash
-$ consul-kv-sync -dir kv-files/production -consul-addr http://consul:8500 -verbose
-```
+## Behaviour
 
-When ACLs are enabled, the token is read from the `CONSUL_HTTP_TOKEN` environment variable, following the Consul CLI convention:
+- **Only the keys in the input are read and written.** Consul KV is shared, so a key that is not in the input is neither reported nor deleted.
+- A key that is taken out of the input stays in Consul as it is. Delete it by hand.
+- Values are printed. Do not keep secrets in Consul KV, or in the input.
+- A key that someone else writes during a run is not overwritten: the transaction fails.
+- A key with flags is a difference, because the input cannot declare them. `-apply` sets them to 0.
+- `-apply` prints the differences, makes the changes, then reads the keys again and prints what still differs.
+- Changes are written in transactions of up to 128 keys. Consul rejects a transaction larger than its `txn_max_req_len`. A run that fails midway keeps the transactions made so far. Running it again writes the rest.
+- Runs do not lock each other out. Start them one at a time, or an older input may be applied last.
 
-```bash
-$ CONSUL_HTTP_TOKEN=<token> consul-kv-sync -dir kv-files/production
-```
+## Requires
 
-Export to JSON format:
+Consul 1.14 or later.
 
-```bash
-$ consul-kv-sync -dir kv-files/production -export > production-kv.json
-```
-
-## Configuration
-
-`consul-kv-sync` syncs the YAML files in whatever directory `-dir` points at. Organizing configuration by environment is a matter of directory naming, not a tool feature: keep one directory per environment and point `-dir` at the one you want to sync.
-
-See the `example/` directory for a sample layout.
-
-## How it Works
-
-1. Loads every `.yaml` / `.yml` file directly inside `-dir`
-2. Detects duplicate keys across files
-3. Converts nested YAML structure to flat key-value pairs
-4. Synchronizes to Consul using Transaction API in batches
-
-The directory is the source of truth: to add configuration, drop a YAML file into it. There is no separate manifest to keep in sync.
+When ACLs are enabled, `CONSUL_HTTP_TOKEN` needs `key:read` on every key in the input, and `key:write` with `-apply`.
 
 ## License
 
