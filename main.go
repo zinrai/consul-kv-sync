@@ -13,13 +13,6 @@ const (
 	DefaultDatacenter = "dc1"
 )
 
-// Injected at build time by goreleaser ldflags.
-var (
-	version = "dev"
-	commit  = "none"
-	date    = "unknown"
-)
-
 func main() {
 	// Define command line flags
 	var (
@@ -42,7 +35,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("consul-kv-sync version %s (commit: %s, built: %s)\n", version, commit, date)
+		printVersion()
 		return
 	}
 
