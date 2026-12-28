@@ -8,8 +8,6 @@ import (
 	"testing"
 )
 
-// fakeConsul answers every transaction as a read of the stored values, and
-// reports an operation that is not a read unless writes are expected.
 func fakeConsul(t *testing.T, stored map[string]string, writesExpected bool) *consul {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var operations []operation
