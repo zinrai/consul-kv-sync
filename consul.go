@@ -2,204 +2,166 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
+	"slices"
 	"strings"
 	"time"
 )
 
 const (
-	MaxOpsPerTransaction = 64
+	requestTimeout              = 30 * time.Second
+	maxOperationsPerTransaction = 128
 )
 
-// ConsulClient represents a client for Consul API
-type ConsulClient struct {
-	addr       string
-	datacenter string
-	token      string
-	httpClient *http.Client
+type consul struct {
+	client *http.Client
+	addr   string
+	token  string
 }
 
-// NewConsulClient creates a new Consul client.
-// The ACL token is read from the CONSUL_HTTP_TOKEN environment variable, matching the Consul CLI convention.
-func NewConsulClient(addr, datacenter string) *ConsulClient {
-	return &ConsulClient{
-		addr:       addr,
-		datacenter: datacenter,
-		token:      os.Getenv("CONSUL_HTTP_TOKEN"),
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+func newConsul(addr, token string) *consul {
+	// Not rejected: the consul CLI accepts CONSUL_HTTP_ADDR without a scheme.
+	if !strings.Contains(addr, "://") {
+		addr = "http://" + addr
+	}
+	return &consul{
+		client: &http.Client{Timeout: requestTimeout},
+		addr:   strings.TrimRight(addr, "/"),
+		token:  token,
 	}
 }
 
-// executeTransaction executes a transaction with the given operations
-func (c *ConsulClient) executeTransaction(ops []TxnOp) (*TxnResponse, error) {
-	url := fmt.Sprintf("%s/v1/txn?dc=%s", c.addr, c.datacenter)
-
-	jsonData, err := json.Marshal(ops)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal operations: %w", err)
-	}
-
-	req, err := http.NewRequest("PUT", url, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if c.token != "" {
-		req.Header.Set("X-Consul-Token", c.token)
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to execute request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %w", err)
-	}
-
-	// Parse response regardless of status code
-	var txnResp TxnResponse
-	if err := json.Unmarshal(body, &txnResp); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
-	}
-
-	// Handle different status codes
-	switch resp.StatusCode {
-	case http.StatusOK:
-		return &txnResp, nil
-	case http.StatusConflict:
-		return &txnResp, fmt.Errorf("transaction rolled back with %d errors", len(txnResp.Errors))
-	default:
-		return nil, fmt.Errorf("unexpected status code: %d, body: %s", resp.StatusCode, string(body))
-	}
-}
-
-// syncKVPairs synchronizes all KV pairs to Consul
-func (c *ConsulClient) syncKVPairs(pairs []KVPair, verbose bool) (*ExecutionSummary, error) {
-	ops := createTransactionOps(pairs)
-	chunks := chunkOps(ops, MaxOpsPerTransaction)
-
-	summary := &ExecutionSummary{
-		TotalKeys:    len(pairs),
-		TotalBatches: len(chunks),
-		Results:      make([]BatchResult, 0, len(chunks)),
-	}
-
-	if verbose {
-		fmt.Printf("Syncing %d key-value pairs in %d batches...\n", len(pairs), len(chunks))
-	}
-
-	for i, chunk := range chunks {
-		if verbose {
-			fmt.Printf("\nProcessing batch %d/%d (%d operations)...\n", i+1, len(chunks), len(chunk))
-			printBatchKeys(chunk)
+func (c *consul) readAll(ctx context.Context, keys []string) (map[string]storedValue, error) {
+	stored := make(map[string]storedValue, len(keys))
+	for batch := range slices.Chunk(keys, maxOperationsPerTransaction) {
+		if err := c.read(ctx, batch, stored); err != nil {
+			return nil, err
 		}
+	}
+	return stored, nil
+}
 
-		result := BatchResult{
-			BatchIndex:   i,
-			ProcessedOps: len(chunk),
-		}
+type operation struct {
+	KV kvOperation
+}
 
-		txnResp, err := c.executeTransaction(chunk)
-		if err != nil {
-			result.Success = false
-			result.Error = err
-			if txnResp != nil {
-				result.OpErrors = txnResp.Errors
+type kvOperation struct {
+	Verb  string
+	Key   string
+	Value []byte
+	Index uint64
+}
+
+// Not GET on kv/: Consul redirects a key that has an empty segment to another
+// key, and would answer with the value of that one.
+func (c *consul) read(ctx context.Context, keys []string, stored map[string]storedValue) error {
+	operations := make([]operation, len(keys))
+	for i, key := range keys {
+		operations[i].KV = kvOperation{Verb: "get-or-empty", Key: key}
+	}
+	response, body, err := c.transact(ctx, operations)
+	if err != nil {
+		return err
+	}
+	if response.StatusCode != http.StatusOK {
+		return responseError(response, body)
+	}
+
+	var answer struct {
+		Results []struct {
+			KV struct {
+				Key         string
+				Value       []byte
+				Flags       uint64
+				ModifyIndex uint64
 			}
-			summary.FailedBatches++
-		} else {
-			result.Success = true
-			summary.SuccessBatches++
-		}
-
-		summary.Results = append(summary.Results, result)
-
-		if verbose && result.Success {
-			fmt.Printf("Batch %d/%d completed successfully\n", i+1, len(chunks))
-		}
-
-		// Add a small delay between batches to avoid overwhelming the server
-		if i < len(chunks)-1 {
-			time.Sleep(100 * time.Millisecond)
 		}
 	}
-
-	return summary, nil
-}
-
-// printBatchKeys prints all keys in a batch
-func printBatchKeys(ops []TxnOp) {
-	fmt.Println("Keys to be registered:")
-	for _, op := range ops {
-		if op.KV != nil {
-			fmt.Printf("  - %s\n", op.KV.Key)
+	if err := json.Unmarshal(body, &answer); err != nil {
+		return err
+	}
+	// Not taken as the whole answer: Consul leaves out the keys that the token
+	// cannot read, and they would be reported as missing.
+	if len(answer.Results) != len(keys) {
+		return errors.New("the token cannot read every key in the input")
+	}
+	for _, result := range answer.Results {
+		// Not told by the value: a key that exists can have an empty one.
+		if pair := result.KV; pair.ModifyIndex != 0 {
+			stored[pair.Key] = storedValue{string(pair.Value), pair.Flags, pair.ModifyIndex}
 		}
 	}
+	return nil
 }
 
-// formatExecutionSummary formats the execution summary for display
-func formatExecutionSummary(summary *ExecutionSummary) string {
-	var sb strings.Builder
-
-	writeHeader(&sb)
-	writeSummaryStats(&sb, summary)
-
-	if summary.FailedBatches > 0 {
-		writeFailedBatches(&sb, summary)
+func (c *consul) apply(ctx context.Context, changes []change) error {
+	operations := make([]operation, len(changes))
+	for i, change := range changes {
+		// Not the verb set: it would overwrite a value written since the keys
+		// were read.
+		operations[i].KV = kvOperation{"cas", change.key, []byte(change.value), change.baseIndex}
 	}
-
-	writeStatusMessage(&sb, summary)
-
-	return sb.String()
+	response, body, err := c.transact(ctx, operations)
+	if err != nil {
+		return err
+	}
+	if response.StatusCode == http.StatusConflict {
+		return rollbackError(body, changes)
+	}
+	if response.StatusCode != http.StatusOK {
+		return responseError(response, body)
+	}
+	return nil
 }
 
-func writeHeader(sb *strings.Builder) {
-	sb.WriteString("\n" + strings.Repeat("=", 60) + "\n")
-	sb.WriteString("Execution Summary\n")
-	sb.WriteString(strings.Repeat("=", 60) + "\n\n")
+func (c *consul) transact(ctx context.Context, operations []operation) (*http.Response, []byte, error) {
+	payload, err := json.Marshal(operations)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c.send(ctx, http.MethodPut, "txn", bytes.NewReader(payload))
 }
 
-func writeSummaryStats(sb *strings.Builder, summary *ExecutionSummary) {
-	sb.WriteString(fmt.Sprintf("Total key-value pairs: %d\n", summary.TotalKeys))
-	sb.WriteString(fmt.Sprintf("Total batches: %d\n", summary.TotalBatches))
-	sb.WriteString(fmt.Sprintf("Successful batches: %d\n", summary.SuccessBatches))
-	sb.WriteString(fmt.Sprintf("Failed batches: %d\n", summary.FailedBatches))
-}
-
-func writeFailedBatches(sb *strings.Builder, summary *ExecutionSummary) {
-	sb.WriteString("\nFailed Batches:\n")
-	sb.WriteString(strings.Repeat("-", 60) + "\n")
-
-	for _, result := range summary.Results {
-		if !result.Success {
-			sb.WriteString(fmt.Sprintf("Batch %d (failed with %d operations): %v\n", result.BatchIndex+1, result.ProcessedOps, result.Error))
-			writeOperationErrors(sb, result.OpErrors)
+func rollbackError(body []byte, changes []change) error {
+	var response struct {
+		Errors []struct {
+			OpIndex int
+			What    string
 		}
 	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		return err
+	}
+	errs := []error{fmt.Errorf("transaction of %d change(s) rolled back", len(changes))}
+	for _, failure := range response.Errors {
+		errs = append(errs, errors.New(failure.What))
+	}
+	return errors.Join(errs...)
 }
 
-func writeOperationErrors(sb *strings.Builder, errors []TxnError) {
-	for _, opErr := range errors {
-		sb.WriteString(fmt.Sprintf("  - Operation %d: %s\n", opErr.OpIndex, opErr.What))
+func (c *consul) send(ctx context.Context, method, apiPath string, payload io.Reader) (*http.Response, []byte, error) {
+	request, err := http.NewRequestWithContext(ctx, method, c.addr+"/v1/"+apiPath, payload)
+	if err != nil {
+		return nil, nil, err
 	}
+	if c.token != "" {
+		request.Header.Set("X-Consul-Token", c.token)
+	}
+
+	response, err := c.client.Do(request)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	return response, body, err
 }
 
-func writeStatusMessage(sb *strings.Builder, summary *ExecutionSummary) {
-	switch {
-	case summary.SuccessBatches == summary.TotalBatches:
-		sb.WriteString("\n[SUCCESS] All operations completed successfully!\n")
-	case summary.SuccessBatches > 0:
-		sb.WriteString("\n[WARNING] Partial success: Some batches failed.\n")
-	default:
-		sb.WriteString("\n[ERROR] All batches failed.\n")
-	}
+func responseError(response *http.Response, body []byte) error {
+	return fmt.Errorf("consul returned %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
 }
