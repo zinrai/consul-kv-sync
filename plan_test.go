@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestPlan(t *testing.T) {
+func TestPlanListsOnlyDifferingDeclaredKeys(t *testing.T) {
 	current := map[string]storedValue{
 		"changed":    {"old", 42, 3},
 		"emptied":    {"old", 0, 4},
