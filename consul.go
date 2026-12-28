@@ -57,11 +57,11 @@ type kvOperation struct {
 	Index uint64
 }
 
-// Not GET on kv/: Consul redirects a key that has an empty segment to another
-// key, and would answer with the value of that one.
 func (c *consul) read(ctx context.Context, keys []string, stored map[string]storedValue) error {
 	operations := make([]operation, len(keys))
 	for i, key := range keys {
+		// Not GET on kv/: Consul redirects a key that has an empty segment to
+		// another key, and would answer with the value of that one.
 		operations[i].KV = kvOperation{Verb: "get-or-empty", Key: key}
 	}
 	response, body, err := c.transact(ctx, operations)
@@ -71,7 +71,10 @@ func (c *consul) read(ctx context.Context, keys []string, stored map[string]stor
 	if response.StatusCode != http.StatusOK {
 		return responseError(response, body)
 	}
+	return storeExistingKeys(body, len(keys), stored)
+}
 
+func storeExistingKeys(body []byte, keysRead int, stored map[string]storedValue) error {
 	var answer struct {
 		Results []struct {
 			KV struct {
@@ -87,7 +90,7 @@ func (c *consul) read(ctx context.Context, keys []string, stored map[string]stor
 	}
 	// Not taken as the whole answer: Consul leaves out the keys that the token
 	// cannot read, and they would be reported as missing.
-	if len(answer.Results) != len(keys) {
+	if len(answer.Results) != keysRead {
 		return errors.New("the token cannot read every key in the input")
 	}
 	for _, result := range answer.Results {
